@@ -18,6 +18,7 @@ permissions:
 env:
   AWS_REGION: ap-south-1
   ECR_REPOSITORY: developer-handover-app
+  INSTANCE_ID: i-0b6d869b1b94f868a
 
 jobs:
   build-and-push:
@@ -27,24 +28,6 @@ jobs:
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
-
-      - name: Diagnose GitHub OIDC claims
-        shell: bash
-        run: |
-          TOKEN=$(curl -sS \
-            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" \
-            | jq -r '.value')
-
-          export TOKEN
-          python3 -c '
-          import os, json, base64
-          payload = os.environ["TOKEN"].split(".")[1]
-          payload += "=" * (-len(payload) % 4)
-          claims = json.loads(base64.urlsafe_b64decode(payload))
-          for key in ("iss", "aud", "sub"):
-              print(f"{key}: {claims.get(key)}")
-          '
 
       - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v4
@@ -59,8 +42,97 @@ jobs:
       - name: Build Docker image
         working-directory: docker/Developers_source_code
         run: |
-          docker build -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }} .
+          docker build \
+            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }} .
 
       - name: Push Docker image to ECR
         run: |
-          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          docker push \
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+
+  deploy-to-staging:
+    name: Deploy to Staging EC2
+    needs: build-and-push
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::777313226497:role/GitHubActions-DevOps-Deployment-Role
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy application through AWS SSM
+        shell: bash
+        run: |
+          set -e
+
+          IMAGE_URI="777313226497.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${GITHUB_SHA}"
+
+          jq -n --arg image "$IMAGE_URI" '{
+            commands: [
+              "set -e",
+              "aws ecr get-login-password --region ap-south-1 | sudo docker login --username AWS --password-stdin 777313226497.dkr.ecr.ap-south-1.amazonaws.com",
+              ("sudo docker pull " + $image),
+              "sudo docker rm -f developer-handover-app || true",
+              ("sudo docker run -d --name developer-handover-app --restart unless-stopped -p 127.0.0.1:5000:5000 " + $image),
+              "for i in $(seq 1 12); do if curl --fail --silent --show-error http://127.0.0.1/health; then exit 0; fi; sleep 5; done; echo Health check failed; exit 1"
+            ]
+          }' > /tmp/ssm-parameters.json
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy application image ${GITHUB_SHA}" \
+            --parameters file:///tmp/ssm-parameters.json \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          RESULT=""
+
+          for attempt in $(seq 1 30); do
+            if RESULT=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --output json 2>/tmp/ssm-error); then
+
+              STATUS=$(echo "$RESULT" | jq -r '.Status')
+              echo "SSM deployment status: $STATUS"
+
+              case "$STATUS" in
+                Success|Failed|Cancelled|TimedOut|Cancelling|Undeliverable|Terminated|DeliveryTimedOut|ExecutionTimedOut)
+                  break
+                  ;;
+              esac
+
+            else
+              if ! grep -q "InvocationDoesNotExist" /tmp/ssm-error; then
+                cat /tmp/ssm-error
+                exit 1
+              fi
+            fi
+
+            sleep 5
+          done
+
+          if [ -z "$RESULT" ]; then
+            echo "SSM command result was not available after 150 seconds."
+            exit 1
+          fi
+
+          STATUS=$(echo "$RESULT" | jq -r '.Status')
+
+          echo "$RESULT" | jq '{
+            Status: .Status,
+            StandardOutput: .StandardOutputContent,
+            StandardError: .StandardErrorContent
+          }'
+
+          if [ "$STATUS" != "Success" ]; then
+            echo "Deployment failed. SSM status: $STATUS"
+            exit 1
+          fi
+
+          echo "Deployment and health check completed successfully."
